@@ -193,6 +193,23 @@ struct ndb_search {
 	void *cursor; // MDB_cursor *
 };
 
+// Walks the ids in an id index (note ids, or profile pubkeys) that start with
+// a prefix of hex nibbles, in id order, one result per distinct id. Begin with
+// ndb_note_id_prefix_begin or ndb_profile_pubkey_prefix_begin, step with
+// ndb_id_prefix_next, and always finish with ndb_id_prefix_end before the
+// transaction ends.
+struct ndb_id_prefix_iter {
+	// the current match. It points into the index and stays valid until
+	// the transaction ends.
+	const unsigned char *id;
+	// the note key, or the profile key of the newest profile, for `id`
+	uint64_t key;
+	unsigned char prefix[32];
+	int nibbles; // 1..64
+	int at_end;
+	void *cursor; // MDB_cursor *
+};
+
 // From-client event
 struct ndb_fce {
 	enum fce_type evtype;
@@ -666,6 +683,10 @@ void *ndb_get_profile_by_pubkey(struct ndb_txn *txn, const unsigned char *pubkey
 void *ndb_get_profile_by_key(struct ndb_txn *txn, uint64_t key, size_t *len);
 uint64_t ndb_get_notekey_by_id(struct ndb_txn *txn, const unsigned char *id);
 uint64_t ndb_get_profilekey_by_pubkey(struct ndb_txn *txn, const unsigned char *id);
+int ndb_note_id_prefix_begin(struct ndb_txn *txn, struct ndb_id_prefix_iter *iter, const unsigned char *prefix, int nibbles);
+int ndb_profile_pubkey_prefix_begin(struct ndb_txn *txn, struct ndb_id_prefix_iter *iter, const unsigned char *prefix, int nibbles);
+int ndb_id_prefix_next(struct ndb_id_prefix_iter *iter);
+void ndb_id_prefix_end(struct ndb_id_prefix_iter *iter);
 struct ndb_note *ndb_get_note_by_id(struct ndb_txn *txn, const unsigned char *id, size_t *len, uint64_t *primkey);
 struct ndb_note *ndb_get_note_by_key(struct ndb_txn *txn, uint64_t key, size_t *len);
 int ndb_note_seen_on_relay(struct ndb_txn *txn, uint64_t note_key, const char *relay);

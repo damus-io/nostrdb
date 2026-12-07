@@ -4148,6 +4148,214 @@ void test_replay_attack() {
 	delete_test_db();
 }
 
+// a kind-`kind` event with a crafted id and pubkey, for dbs that skip note
+// verification
+static int id_prefix_event(char *buf, size_t bufsize, const char *id,
+			   const char *pubkey, uint32_t created_at, int kind,
+			   const char *content)
+{
+	static const char sig[] =
+		"00000000000000000000000000000000"
+		"00000000000000000000000000000000"
+		"00000000000000000000000000000000"
+		"00000000000000000000000000000000";
+
+	return snprintf(buf, bufsize,
+		"[\"EVENT\",\"s\",{\"id\":\"%s\",\"pubkey\":\"%s\","
+		"\"created_at\":%u,\"kind\":%d,\"tags\":[],"
+		"\"content\":\"%s\",\"sig\":\"%s\"}]",
+		id, pubkey, created_at, kind, content, sig);
+}
+
+static void id_prefix_ingest(struct ndb *ndb, const char *id,
+			     const char *pubkey, uint32_t created_at, int kind,
+			     const char *content)
+{
+	char json[1024];
+	int len = id_prefix_event(json, sizeof(json), id, pubkey, created_at,
+				  kind, content);
+	assert(len > 0 && len < (int)sizeof(json));
+	assert(ndb_process_event(ndb, json, len));
+}
+
+#define PREFIX_MAX_MATCHES 8
+
+struct id_prefix_matches {
+	unsigned char ids[PREFIX_MAX_MATCHES][32];
+	uint64_t keys[PREFIX_MAX_MATCHES];
+	int count;
+};
+
+// collect every match for a hex prefix. Odd-length hex is padded with a
+// trailing '0' before decoding; `nibbles` says how much of it counts.
+static int id_prefix_collect(struct ndb_txn *txn, int profiles,
+			     const char *hex, int nibbles,
+			     struct id_prefix_matches *out)
+{
+	unsigned char prefix[32] = {0};
+	char padded[65] = {0};
+	struct ndb_id_prefix_iter iter;
+	size_t hexlen = strlen(hex);
+	int ok;
+
+	assert(hexlen <= 64);
+	memcpy(padded, hex, hexlen);
+	if (hexlen % 2)
+		padded[hexlen++] = '0';
+	assert(hex_decode(padded, hexlen, prefix, hexlen / 2));
+
+	out->count = 0;
+	ok = profiles
+		? ndb_profile_pubkey_prefix_begin(txn, &iter, prefix, nibbles)
+		: ndb_note_id_prefix_begin(txn, &iter, prefix, nibbles);
+
+	for (; ok; ok = ndb_id_prefix_next(&iter)) {
+		assert(out->count < PREFIX_MAX_MATCHES);
+		memcpy(out->ids[out->count], iter.id, 32);
+		out->keys[out->count] = iter.key;
+		out->count++;
+	}
+
+	ndb_id_prefix_end(&iter);
+	return out->count;
+}
+
+static int id_prefix_has(struct id_prefix_matches *m, const char *hexid)
+{
+	unsigned char id[32];
+	int i;
+
+	assert(hex_decode(hexid, 64, id, sizeof(id)));
+	for (i = 0; i < m->count; i++) {
+		if (!memcmp(m->ids[i], id, 32))
+			return 1;
+	}
+	return 0;
+}
+
+static void test_id_prefix_lookups()
+{
+	struct ndb *ndb;
+	struct ndb_txn txn;
+	struct ndb_config config;
+	struct id_prefix_matches m;
+	struct ndb_id_prefix_iter iter;
+	unsigned char id[32];
+	int i;
+
+	static const char pk[] =
+		"1111111111111111111111111111111111111111111111111111111111111111";
+	static const char *ids[] = {
+		"abc12f3d00000000000000000000000000000000000000000000000000000001",
+		"abc12f3d00000000000000000000000000000000000000000000000000000002",
+		"abc12f3e00000000000000000000000000000000000000000000000000000000",
+		"abc0000000000000000000000000000000000000000000000000000000000000",
+		"abd0000000000000000000000000000000000000000000000000000000000000",
+	};
+	static const char beef1[] =
+		"beef000000000000000000000000000000000000000000000000000000000001";
+	static const char beef2[] =
+		"beef000000000000000000000000000000000000000000000000000000000002";
+
+	ndb_default_config(&config);
+	ndb_config_set_flags(&config, NDB_FLAG_SKIP_NOTE_VERIFY);
+
+	// an empty db has nothing under any prefix
+	delete_test_db();
+	assert(ndb_init(&ndb, test_dir, &config));
+	assert(ndb_begin_query(ndb, &txn));
+	assert(id_prefix_collect(&txn, 0, "a", 1, &m) == 0);
+	assert(id_prefix_collect(&txn, 1, "a", 1, &m) == 0);
+	ndb_end_query(&txn);
+
+	for (i = 0; i < (int)(sizeof(ids) / sizeof(ids[0])); i++)
+		id_prefix_ingest(ndb, ids[i], pk, 1700000000 + i, 1, "hi");
+
+	// two profile versions for beef..01, older first, so the pubkey index
+	// holds two entries for it
+	id_prefix_ingest(ndb, "e000000000000000000000000000000000000000000000000000000000000001",
+			 beef1, 1000, 0, "{\\\"name\\\":\\\"old\\\"}");
+	id_prefix_ingest(ndb, "e000000000000000000000000000000000000000000000000000000000000002",
+			 beef2, 1000, 0, "{\\\"name\\\":\\\"two\\\"}");
+	ndb_destroy(ndb);
+
+	assert(ndb_init(&ndb, test_dir, &config));
+	id_prefix_ingest(ndb, "e000000000000000000000000000000000000000000000000000000000000003",
+			 beef1, 2000, 0, "{\\\"name\\\":\\\"new\\\"}");
+	ndb_destroy(ndb);
+
+	assert(ndb_init(&ndb, test_dir, &config));
+	assert(ndb_begin_query(ndb, &txn));
+
+	// two ids sharing an 8-nibble prefix, in id order, with the same keys
+	// the exact lookup gives
+	assert(id_prefix_collect(&txn, 0, "abc12f3d", 8, &m) == 2);
+	assert(hex_decode(ids[0], 64, id, sizeof(id)));
+	assert(!memcmp(m.ids[0], id, 32));
+	assert(m.keys[0] == ndb_get_notekey_by_id(&txn, id));
+	assert(hex_decode(ids[1], 64, id, sizeof(id)));
+	assert(!memcmp(m.ids[1], id, 32));
+	assert(m.keys[1] == ndb_get_notekey_by_id(&txn, id));
+	assert(m.keys[0] && m.keys[1] && m.keys[0] != m.keys[1]);
+
+	// a half-byte prefix
+	assert(id_prefix_collect(&txn, 0, "abc12f3", 7, &m) == 3);
+	assert(id_prefix_has(&m, ids[0]));
+	assert(id_prefix_has(&m, ids[1]));
+	assert(id_prefix_has(&m, ids[2]));
+
+	// the low nibble past an odd count is ignored
+	assert(id_prefix_collect(&txn, 0, "abc12f3f", 7, &m) == 3);
+
+	assert(id_prefix_collect(&txn, 0, "abc1", 4, &m) == 3);
+	assert(!id_prefix_has(&m, ids[3]));
+	assert(id_prefix_collect(&txn, 0, "abc", 3, &m) == 4);
+	assert(!id_prefix_has(&m, ids[4]));
+	assert(id_prefix_collect(&txn, 0, "a", 1, &m) == 5);
+
+	// a whole id is an exact match
+	assert(id_prefix_collect(&txn, 0, ids[1], 64, &m) == 1);
+	assert(id_prefix_has(&m, ids[1]));
+
+	// the seek lands on abd0.., which doesn't match
+	assert(id_prefix_collect(&txn, 0, "abc12f3f", 8, &m) == 0);
+	// the seek runs past the last key
+	assert(id_prefix_collect(&txn, 0, "ffff", 4, &m) == 0);
+
+	// out-of-range nibble counts are rejected
+	memset(id, 0xab, sizeof(id));
+	assert(!ndb_note_id_prefix_begin(&txn, &iter, id, 0));
+	ndb_id_prefix_end(&iter);
+	assert(!ndb_note_id_prefix_begin(&txn, &iter, id, 65));
+	ndb_id_prefix_end(&iter);
+
+	// stopping early and starting another scan in the same txn
+	assert(ndb_note_id_prefix_begin(&txn, &iter, id, 1));
+	ndb_id_prefix_end(&iter);
+	assert(!ndb_id_prefix_next(&iter));
+	assert(id_prefix_collect(&txn, 0, "abc12f3d", 8, &m) == 2);
+
+	// profiles: one result per pubkey, with the newest profile's key
+	assert(id_prefix_collect(&txn, 1, "beef", 4, &m) == 2);
+	assert(id_prefix_has(&m, beef1));
+	assert(id_prefix_has(&m, beef2));
+	assert(hex_decode(beef1, 64, id, sizeof(id)));
+	assert(m.keys[0] == ndb_get_profilekey_by_pubkey(&txn, id));
+	assert(hex_decode(beef2, 64, id, sizeof(id)));
+	assert(m.keys[1] == ndb_get_profilekey_by_pubkey(&txn, id));
+	// the older version is still stored, so the collapse had work to do
+	assert(m.keys[0] == 3);
+	assert(ndb_get_profile_by_key(&txn, 1, NULL));
+
+	// the note index and the profile index don't mix
+	assert(id_prefix_collect(&txn, 0, "beef", 4, &m) == 0);
+	assert(id_prefix_collect(&txn, 1, "abc", 3, &m) == 0);
+
+	ndb_end_query(&txn);
+	ndb_destroy(ndb);
+	delete_test_db();
+}
+
 int main(int argc, const char *argv[]) {
 	delete_test_db();
 
@@ -4231,6 +4439,9 @@ int main(int argc, const char *argv[]) {
 
 	// profiles
 	test_replacement();
+
+	// id prefix lookups
+	test_id_prefix_lookups();
 
 	printf("All tests passed!\n");       // Print this if all tests pass.
 }

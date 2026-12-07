@@ -3402,6 +3402,129 @@ uint64_t ndb_get_profilekey_by_pubkey(struct ndb_txn *txn, const unsigned char *
 	return ndb_get_indexkey_by_id(txn, NDB_DB_PROFILE_PK, id);
 }
 
+// Does `id` start with the first `nibbles` hex nibbles of `prefix`?
+static int ndb_id_has_prefix(const unsigned char *id,
+			     const unsigned char *prefix, int nibbles)
+{
+	int bytes = nibbles / 2;
+
+	if (memcmp(id, prefix, bytes))
+		return 0;
+
+	if (nibbles % 2)
+		return (id[bytes] & 0xF0) == (prefix[bytes] & 0xF0);
+
+	return 1;
+}
+
+// The cursor sits on the first entry of a run of equal ids. Report that id if
+// it still has the prefix, then walk past the rest of the run so the key we
+// report is the newest one (the same entry ndb_get_tsid picks), leaving the
+// cursor on the next run's first entry.
+static int ndb_id_prefix_step(struct ndb_id_prefix_iter *iter)
+{
+	MDB_val k, v;
+
+	if (iter->at_end || !iter->cursor)
+		return 0;
+
+	if (mdb_cursor_get(iter->cursor, &k, &v, MDB_GET_CURRENT) ||
+	    k.mv_size != sizeof(struct ndb_tsid) ||
+	    !ndb_id_has_prefix(k.mv_data, iter->prefix, iter->nibbles)) {
+		iter->at_end = 1;
+		return 0;
+	}
+
+	iter->id = k.mv_data;
+	iter->key = *(uint64_t *)v.mv_data;
+
+	for (;;) {
+		if (mdb_cursor_get(iter->cursor, &k, &v, MDB_NEXT)) {
+			iter->at_end = 1;
+			break;
+		}
+
+		if (memcmp(k.mv_data, iter->id, 32))
+			break;
+
+		iter->key = *(uint64_t *)v.mv_data;
+	}
+
+	return 1;
+}
+
+static int ndb_id_prefix_begin(struct ndb_txn *txn,
+			       struct ndb_id_prefix_iter *iter,
+			       enum ndb_dbs db,
+			       const unsigned char *prefix, int nibbles)
+{
+	MDB_val k, v;
+	struct ndb_tsid tsid;
+	int bytes;
+
+	memset(iter, 0, sizeof(*iter));
+
+	if (nibbles < 1 || nibbles > 64)
+		return 0;
+
+	// copy the whole bytes, the high half of an odd nibble, and zero the
+	// rest, so the seek key is the lowest id with this prefix
+	bytes = nibbles / 2;
+	memcpy(iter->prefix, prefix, bytes);
+	if (nibbles % 2)
+		iter->prefix[bytes] = prefix[bytes] & 0xF0;
+	iter->nibbles = nibbles;
+
+	memcpy(tsid.id, iter->prefix, 32);
+	tsid.timestamp = 0;
+
+	if (mdb_cursor_open(txn->mdb_txn, txn->lmdb->dbs[db],
+			    (MDB_cursor **)&iter->cursor)) {
+		iter->cursor = NULL;
+		return 0;
+	}
+
+	k.mv_data = &tsid;
+	k.mv_size = sizeof(tsid);
+
+	// the first key at or after the lowest id with this prefix. if there
+	// is none, every id in the index sorts before the prefix.
+	if (mdb_cursor_get(iter->cursor, &k, &v, MDB_SET_RANGE)) {
+		iter->at_end = 1;
+		return 0;
+	}
+
+	return ndb_id_prefix_step(iter);
+}
+
+int ndb_note_id_prefix_begin(struct ndb_txn *txn,
+			     struct ndb_id_prefix_iter *iter,
+			     const unsigned char *prefix, int nibbles)
+{
+	return ndb_id_prefix_begin(txn, iter, NDB_DB_NOTE_ID, prefix, nibbles);
+}
+
+int ndb_profile_pubkey_prefix_begin(struct ndb_txn *txn,
+				    struct ndb_id_prefix_iter *iter,
+				    const unsigned char *prefix, int nibbles)
+{
+	return ndb_id_prefix_begin(txn, iter, NDB_DB_PROFILE_PK, prefix,
+				   nibbles);
+}
+
+int ndb_id_prefix_next(struct ndb_id_prefix_iter *iter)
+{
+	return ndb_id_prefix_step(iter);
+}
+
+void ndb_id_prefix_end(struct ndb_id_prefix_iter *iter)
+{
+	if (iter->cursor)
+		mdb_cursor_close(iter->cursor);
+	iter->cursor = NULL;
+	iter->at_end = 1;
+}
+
 struct ndb_note *ndb_get_note_by_key(struct ndb_txn *txn, uint64_t key, size_t *len)
 {
 	return ndb_lookup_by_key(txn, key, NDB_DB_NOTE, len);
